@@ -105,6 +105,9 @@ impl<S: Stream + Unpin> Stream for Admitted<S> {
 }
 
 pub async fn admit(State(state): State<ServerState>, mut request: Request, next: Next) -> Response {
+    if request.uri().path() == "/v1/videos" && !super::video_api::PUBLIC_VIDEO_API_ENABLED {
+        return next.run(request).await;
+    }
     // `GET /v1/responses` 是 WebSocket 握手（101 Switching Protocols）或 426 探针：
     // 一方面不能用 `Body::from_stream` 改写 101 升级响应体，另一方面握手本身不代表
     // 单次对话推理 —— 真正的连接数占位与逐轮并发/内存准入由 `responses_ws` 执行。
@@ -127,7 +130,7 @@ pub async fn admit(State(state): State<ServerState>, mut request: Request, next:
         Class::Request
     } else {
         match req_path {
-            "/v1/chat/completions" | "/v1/responses" | "/v1/messages" => Class::Request,
+            "/v1/chat/completions" | "/v1/responses" | "/v1/messages" | "/v1/videos" => Class::Request,
             // count_tokens 与工具端点同样把请求体整包读进内存：一样占并发票、记内存
             // 预算，否则它们绕过全部容量治理（路径与 `gateway_router` 的登记对应）。
             // `/mcp/vision` 不在此列：它内部用 HTTP 回调本机的 `/v1/chat/completions`

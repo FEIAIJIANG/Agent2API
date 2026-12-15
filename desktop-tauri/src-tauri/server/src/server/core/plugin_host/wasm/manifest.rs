@@ -15,6 +15,7 @@ pub const CAPABILITIES: &[&str] = &[
     "login.interaction.v1", "login.callback.v1", "login.captcha.geetest.v1", "login.captcha.alicom4.v1", "native.helpers.v1",
     "settings.schema.v1", "login.sms.v1", "login.sms.alicom4.v1", "login.device.v1", "resources.fetch-public.v1", "protocol.convert.v1",
     "http.account-origin.v1", "runtime.platform.v1", "verification.account.v1", "verification.claim.v1",
+    "provider.media-assets.v1", "provider.media-tasks.v1",
     "runtime.architecture.v1", "runtime.client-fingerprint.v1", "request.context.v1",
     "login.managed.v1", "login.loopback.v1", "login.captcha.aliyun.v1",
     "resources.inbound-images.v1", "login.desktop.chatglm.v1", "http.catpaw-turn.v1",
@@ -138,6 +139,7 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         ("login.desktop.chatglm.v1", &["login.forms.v1", "accounts.cas.v1"][..]),
         ("catalog.accounts.v1", &["catalog.v1", "accounts.cas.v1"][..]),
         ("accounts.identity.v1", &["accounts.cas.v1"][..]),
+        ("provider.media-tasks.v1", &["accounts.cas.v1", "native.helpers.v1"][..]),
         ("claim.doubao-tasks.v1", &["accounts.cas.v1", "accounts.identity.v1", "http.v1", "http.timeout.v1"][..]),
         ("verification.account.v1", &["accounts.cas.v1", "state.v1"][..]),
         ("verification.claim.v1", &["verification.account.v1"][..]),
@@ -278,6 +280,29 @@ pub fn checked_entry(dir: &Path, entry: &str) -> Result<PathBuf, String> {
     let path = dir.join(entry).canonicalize().map_err(|_| "插件入口不存在")?;
     if !path.starts_with(root) || !path.is_file() { return Err("插件入口必须是包内的普通文件".into()); }
     Ok(path)
+}
+
+
+#[cfg(test)]
+pub(super) fn test_options(provider: &str, requires: &[&str]) -> Options {
+    Options {
+        provider: provider.to_string(),
+        manifest: Manifest {
+            abi: ABI,
+            requires: requires.iter().map(|value| (*value).to_string()).collect(),
+            origins: Vec::new(),
+            account_origin: None,
+            desktop_launch: None,
+            managed_login: None,
+            managed_task: None,
+            helpers: Vec::new(),
+            memory_mib: DEFAULT_MEMORY_MIB,
+            concurrency: 1,
+            concurrency_hard_limit: None,
+            verified: false,
+        },
+        source_digest: [0; 32],
+    }
 }
 
 impl Options {

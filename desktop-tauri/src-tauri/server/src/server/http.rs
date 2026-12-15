@@ -236,6 +236,15 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 桌面壳的请求由壳带第一把 Key（gateway::request_builder）不受影响。
         .route("/api/session", get(api::session::get_session))
         .route("/api/panel/events", get(api::panel_events::events))
+        // Persistent media routes are protected; provider/account ownership is checked on every operation.
+        .route("/api/media/tasks", get(api::provider_media::list_tasks)
+            .post(api::provider_media::create_task))
+        .route("/api/media/tasks/{id}", get(api::provider_media::get_task)
+            .post(api::provider_media::cancel_task))
+        .route("/api/media/assets", get(api::provider_media::list))
+        .route("/api/media/assets/usage", get(api::provider_media::usage))
+        .route("/api/media/assets/{id}", get(api::provider_media::download)
+            .head(api::provider_media::head).delete(api::provider_media::delete))
         .route(
             "/api/config",
             get(api::config_api::get_config)
@@ -1242,6 +1251,14 @@ pub fn gateway_router(state: ServerState) -> Router {
         )
         .route("/v1/images/generations", post(api::images::generations))
         .route("/v1/images/edits", post(api::images::edits))
+        // OpenAI-compatible asynchronous video lifecycle. The create handler
+        // enforces its multipart field budget incrementally while reading chunks;
+        // DefaultBodyLimit is intentionally not used because Multipart maps its
+        // extractor rejection to 400 instead of the API's required 413 response.
+        .route("/v1/videos", post(api::video_api::create))
+        .route("/v1/videos/{id}", get(api::video_api::get))
+        .route("/v1/videos/{id}/cancel", post(api::video_api::cancel))
+        .route("/v1/videos/{id}/content", get(api::video_api::content).head(api::video_api::content_head))
         .route("/v1/embeddings", post(api::embeddings::create))
         .route("/v1/rerank", post(api::rerank::create))
         .route("/v1/decisions", post(api::decisions::create_decisions))
@@ -1509,7 +1526,15 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         // `response.create` 对话由 `responses_ws` 逐轮执行 `authenticate_call`。
         let is_responses_ws_handshake =
             path == "/v1/responses" && *request.method() == Method::GET;
-        let access = if path == "/v1/messages/count_tokens" || is_responses_ws_handshake {
+        // Video status, cancellation and content reads are task-management
+        // operations, not billable generation calls. They still require a valid
+        // API Key and receive its identity extension for owner checks.
+        let is_video_management = (path.starts_with("/v1/videos/")
+            && (*request.method() == Method::GET
+                || (*request.method() == Method::HEAD && path.ends_with("/content"))
+                || (*request.method() == Method::POST && path.ends_with("/cancel"))))
+            || (path == "/v1/videos" && !api::video_api::PUBLIC_VIDEO_API_ENABLED);
+        let access = if path == "/v1/messages/count_tokens" || is_responses_ws_handshake || is_video_management {
             api::model_access::authenticate(request.headers(), "")
         } else {
             api::model_access::authenticate_call(request.headers(), "")
@@ -2066,6 +2091,131 @@ mod body_limit_tests {
             .unwrap_or(0)
     }
 
+    /// 视频 multipart 在进入解析器前由路由级 body limit 限制整个请求体。
+    #[test]
+    fn body_limits_video_multipart_rejects_oversized_request() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_video_multipart_rejects_oversized_request"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let mut body = String::from(
+                        "--video-limit\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n"
+                    );
+                    body.push_str(&"a".repeat(api::video_api::MAX_MULTIPART_BYTES));
+                    body.push_str("\r\n--video-limit--\r\n");
+                    let response = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/v1/videos")
+                            .header("x-api-key", KEY)
+                            .header("content-type", "multipart/form-data; boundary=video-limit")
+                            .body(Body::from(body))
+                            .expect("视频 multipart 请求构造不应失败"),
+                    ).await.expect("Router 的错误类型是 Infallible");
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                });
+            },
+        );
+    }
+
+
+    /// The multipart parser must reject malformed/unsupported requests before the
+    /// feature gate, so enabling the endpoint later does not expose parser gaps.
+    #[test]
+    fn video_multipart_rejects_invalid_fields_before_feature_gate() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::video_multipart_rejects_invalid_fields_before_feature_gate"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let cases = [
+                        ("reference", vec![
+                            ("model", "muse-video"), ("prompt", "hello"), ("input_reference", "file-bytes")
+                        ], "input_reference_not_supported"),
+                        ("duplicate", vec![
+                            ("model", "muse-video"), ("model", "muse-video"), ("prompt", "hello")
+                        ], "duplicate_field"),
+                        ("seconds", vec![
+                            ("model", "muse-video"), ("prompt", "hello"), ("seconds", "0")
+                        ], "invalid_seconds"),
+                        ("size", vec![
+                            ("model", "muse-video"), ("prompt", "hello"), ("size", "640x480")
+                        ], "invalid_size"),
+                    ];
+                    for (boundary, fields, expected_code) in cases {
+                        let mut body = String::new();
+                        for (name, value) in fields {
+                            body.push_str(&format!(
+                                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                            ));
+                        }
+                        body.push_str(&format!("--{boundary}--\r\n"));
+                        let response = router.clone().oneshot(
+                            Request::builder()
+                                .method(Method::POST)
+                                .uri("/v1/videos")
+                                .header("x-api-key", KEY)
+                                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                                .body(Body::from(body))
+                                .expect("视频 multipart 请求构造不应失败"),
+                        ).await.expect("Router 的错误类型是 Infallible");
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{boundary}");
+                        let value = serde_json::from_slice::<Value>(
+                            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+                        ).unwrap();
+                        assert_eq!(value["error"]["code"], expected_code, "{boundary}");
+                    }
+                });
+            },
+        );
+    }
+
+    /// Public video lifecycle remains unavailable until the Fake Provider acceptance
+    /// suite exercises the complete plugin-RPC-to-HTTP path. Keep every method gated.
+    #[test]
+    fn public_video_lifecycle_is_fail_closed_for_all_http_methods() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::public_video_lifecycle_is_fail_closed_for_all_http_methods"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let boundary = "video-gate";
+                    let body = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmuse-video\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nacceptance\r\n--{boundary}--\r\n"
+                    );
+                    let create = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/v1/videos")
+                            .header("x-api-key", KEY)
+                            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(Body::from(body))
+                            .expect("视频创建请求构造不应失败"),
+                    ).await.expect("Router 的错误类型是 Infallible");
+                    assert_eq!(create.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+                    for (method, path) in [
+                        (Method::GET, "/v1/videos/fake-task"),
+                        (Method::POST, "/v1/videos/fake-task/cancel"),
+                        (Method::GET, "/v1/videos/fake-task/content"),
+                        (Method::HEAD, "/v1/videos/fake-task/content"),
+                    ] {
+                        let response = router.clone().oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(path)
+                                .header("x-api-key", KEY)
+                                .body(Body::empty())
+                                .expect("视频生命周期请求构造不应失败"),
+                        ).await.expect("Router 的错误类型是 Infallible");
+                        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                    }
+                });
+            },
+        );
+    }
+
     /// count_tokens 的请求体比上限多 1 字节：413，不再解析
     #[test]
     fn body_limits_count_tokens_rejects_oversized_request() {
@@ -2273,6 +2423,183 @@ mod body_limit_tests {
                         "/mcp/vision 读请求体期间不该再占并发票：内部的模型调用已经占过"
                     );
                     assert_eq!(after, before, "没有占过就不该有残留");
+                });
+            },
+        );
+    }
+
+    /// Public video lifecycle routes are mounted behind gateway API-key auth.
+    /// Until the Fake Provider lifecycle is accepted, every lifecycle operation
+    /// must fail closed with the same stable 503 envelope (including HEAD).
+    #[test]
+    fn public_video_routes_are_registered_authenticated_and_fail_closed() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::public_video_routes_are_registered_authenticated_and_fail_closed"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+
+                    let unauthorized = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri("/v1/videos/video_test")
+                            .body(Body::empty())
+                            .unwrap(),
+                    ).await.unwrap();
+                    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+                    // Every public lifecycle verb must reject both missing and invalid
+                    // credentials before reaching task lookup, cancellation, or content IO.
+                    for (method, uri) in [
+                        (Method::POST, "/v1/videos"),
+                        (Method::GET, "/v1/videos/video_test"),
+                        (Method::POST, "/v1/videos/video_test/cancel"),
+                        (Method::GET, "/v1/videos/video_test/content"),
+                        (Method::HEAD, "/v1/videos/video_test/content"),
+                    ] {
+                        for key in [None, Some("definitely-invalid-key")] {
+                            let mut request = Request::builder().method(method.clone()).uri(uri);
+                            if let Some(key) = key {
+                                request = request.header("x-api-key", key);
+                            }
+                            let response = router.clone().oneshot(
+                                request.body(Body::empty()).unwrap()
+                            ).await.unwrap();
+                            assert_eq!(
+                                response.status(),
+                                StatusCode::UNAUTHORIZED,
+                                "{method} {uri} must reject missing/invalid API keys"
+                            );
+                        }
+                    }
+
+                    let boundary = "video-test-boundary";
+                    let multipart = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmuse-video\r\n\
+                         --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nA test video\r\n\
+                         --{boundary}--\r\n"
+                    );
+                    let requests = [
+                        (Method::POST, "/v1/videos", Some(format!("multipart/form-data; boundary={boundary}")), multipart),
+                        (Method::GET, "/v1/videos/video_test", None, String::new()),
+                        (Method::POST, "/v1/videos/video_test/cancel", None, String::new()),
+                        (Method::GET, "/v1/videos/video_test/content", None, String::new()),
+                        (Method::HEAD, "/v1/videos/video_test/content", None, String::new()),
+                    ];
+
+                    for (method, uri, content_type, body) in requests {
+                        let mut builder = Request::builder()
+                            .method(method.clone())
+                            .uri(uri)
+                            .header("x-api-key", KEY);
+                        if let Some(value) = content_type {
+                            builder = builder.header("content-type", value);
+                        }
+                        let response = router.clone().oneshot(
+                            builder.body(Body::from(body)).unwrap()
+                        ).await.unwrap();
+                        assert_eq!(
+                            response.status(),
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "{method} {uri} must remain fail-closed"
+                        );
+                        if method != Method::HEAD {
+                            let payload = json_body(response).await;
+                            assert_eq!(payload["error"]["code"], "video_api_not_enabled");
+                        }
+                    }
+
+                    // Parsing and strict field validation happen before the feature gate:
+                    // malformed input must not be hidden behind the generic 503 response.
+                    let malformed = [
+                        ("duplicate_field", "model", "muse-video", "model", "muse-video", "prompt", "A test video"),
+                        ("input_reference_not_supported", "model", "muse-video", "prompt", "A test video", "input_reference", "not-a-file"),
+                        ("invalid_seconds", "model", "muse-video", "prompt", "A test video", "seconds", "0"),
+                    ];
+                    for (expected, first_name, first_value, second_name, second_value, third_name, third_value) in malformed {
+                        let body = format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{first_name}\"\r\n\r\n{first_value}\r\n\
+                             --{boundary}\r\nContent-Disposition: form-data; name=\"{second_name}\"\r\n\r\n{second_value}\r\n\
+                             --{boundary}\r\nContent-Disposition: form-data; name=\"{third_name}\"\r\n\r\n{third_value}\r\n\
+                             --{boundary}--\r\n"
+                        );
+                        let response = router.clone().oneshot(
+                            Request::builder()
+                                .method(Method::POST)
+                                .uri("/v1/videos")
+                                .header("x-api-key", KEY)
+                                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                                .body(Body::from(body))
+                                .unwrap()
+                        ).await.unwrap();
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{expected}");
+                        let payload = json_body(response).await;
+                        assert_eq!(payload["error"]["code"], expected);
+                    }
+
+                    // Enforce both the per-prompt cap and aggregate multipart budget
+                    // through the real HTTP extractor, not only helper-level tests.
+                    let oversized_prompt = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmuse-video\r\n\
+                         --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{}\r\n\
+                         --{boundary}--\r\n",
+                        "p".repeat(crate::server::api::video_api::MAX_MULTIPART_BYTES.min(32 * 1024))
+                    );
+                    let response = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/v1/videos")
+                            .header("x-api-key", KEY)
+                            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(Body::from(oversized_prompt))
+                            .unwrap()
+                    ).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                    let payload = json_body(response).await;
+                    assert_eq!(payload["error"]["code"], "prompt_too_large");
+
+                    let aggregate_overflow = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n\
+                         --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{}\r\n\
+                         --{boundary}--\r\n",
+                        "m".repeat(20 * 1024 + 1),
+                        "p".repeat(20 * 1024)
+                    );
+                    let response = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/v1/videos")
+                            .header("x-api-key", KEY)
+                            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(Body::from(aggregate_overflow))
+                            .unwrap()
+                    ).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                    let payload = json_body(response).await;
+                    assert_eq!(payload["error"]["code"], "multipart_too_large");
+
+                    // The exact aggregate ceiling is accepted; only the next byte
+                    // crosses the limit. With the feature gate closed, valid input
+                    // proceeds to the expected 503 rather than a size rejection.
+                    let exact_limit = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n\
+                         --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{}\r\n\
+                         --{boundary}--\r\n",
+                        "m".repeat(20 * 1024),
+                        "p".repeat(20 * 1024)
+                    );
+                    let response = router.clone().oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/v1/videos")
+                            .header("x-api-key", KEY)
+                            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(Body::from(exact_limit))
+                            .unwrap()
+                    ).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    let payload = json_body(response).await;
+                    assert_eq!(payload["error"]["code"], "video_api_not_enabled");
                 });
             },
         );

@@ -148,6 +148,7 @@ pub mod notifications;
 pub mod onboarding;
 mod officeace_subscription;
 pub mod panel;
+pub mod provider_media;
 pub mod panel_events;
 pub mod panel_oauth;
 pub mod pipeline;
@@ -186,6 +187,7 @@ pub mod queue_api;
 // 实施点在 `core::upstream::payload` 的 send_body（只作用在对话链路，生图不经过），
 // 见该文件模块头
 pub mod image_compress;
+pub mod video_api;
 pub mod vision_compat;
 pub mod web_tools;
 mod vision_compat_record;

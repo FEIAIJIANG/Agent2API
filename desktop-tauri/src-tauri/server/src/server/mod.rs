@@ -952,6 +952,50 @@ impl ServerState {
             return;
         }
 
+        if let Some(media_db) = self.db().cloned() {
+            // Recover once synchronously before starting periodic media cleanup.
+            // This closes the race where a provider scheduler could pick up a
+            // previous process's "processing" row before startup recovery runs.
+            let tasks = db::provider_media_tasks::Store::new(media_db.clone());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis().min(i64::MAX as u128) as i64;
+            match tasks.recover_interrupted("muse", now, 1000) {
+                Ok((failed, canceled)) if failed > 0 || canceled > 0 =>
+                    logging::log("[Media]", &format!("媒体任务启动恢复完成：中断任务终止 {failed} 个，未启动即取消 {canceled} 个")),
+                Ok(_) => {}
+                Err(error) => logging::log("[Media]", &format!("媒体任务启动恢复失败：{error}")),
+            }
+            // Provider-neutral polling is separate from the Muse local-browser worker.
+            // It only consumes tasks with a persisted upstream ID and never resubmits.
+            core::provider_media_worker::spawn(media_db.clone(), self.store.clone());
+            crate::spawn_task(async move {
+                loop {
+                    let db = media_db.clone();
+                    let outcome = tokio::task::spawn_blocking(move || -> Result<(usize, usize, usize, usize), String> {
+                        let store = db::provider_media_assets::Store::new(db)?;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default().as_millis().min(i64::MAX as u128) as i64;
+                        let stale_before = now.saturating_sub(24 * 60 * 60 * 1000);
+                        let expired = store.prune_expired(now, 1000)?;
+                        let abandoned = store.prune_stale_writing(now, stale_before, 1000)?;
+                        let orphaned = store.cleanup_orphans()?;
+                        let sealed_orphans = store.prune_unreferenced_sealed(now, stale_before, 1000)?;
+                        Ok((expired, abandoned, orphaned, sealed_orphans))
+                    }).await;
+                    match outcome {
+                        Ok(Ok((expired, abandoned, orphaned, sealed_orphans))) if expired > 0 || abandoned > 0 || orphaned > 0 || sealed_orphans > 0 =>
+                            logging::log("[Media]", &format!("媒体存储维护完成：过期资源 {expired} 个，废弃未完成上传 {abandoned} 个，孤立文件 {orphaned} 个，终态未引用封存资源 {sealed_orphans} 个")),
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => logging::log("[Media]", &format!("媒体存储维护失败：{error}")),
+                        Err(error) => logging::log("[Media]", &format!("媒体存储维护任务异常：{error}")),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                }
+            });
+        }
+
         let state = self.clone();
         crate::spawn_task(async move {
             logging::log("[Stats]", "历史统计整理已在后台开始（不阻塞面板打开）");

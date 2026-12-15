@@ -2,7 +2,7 @@ name: rust-tests
 
 on:
   push:
-    branches: [main, beta]
+    branches: [main, beta, feat/muse-native-provider]
     paths:
       - 'desktop-tauri/src-tauri/**'
       - 'scripts/cargo-test.mjs'
@@ -28,17 +28,19 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  CARGO_HTTP_TIMEOUT: '120'
 
 jobs:
   server:
     name: 服务端测试 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        # 显式钉在 macos-26（与构建仓库一致），避开 macos-latest 通配标签在 arm64 池排队过长甚至被取消的问题
-        os: [ubuntu-latest, windows-latest, macos-26]
+        # 当前交付范围只验证 Linux 与 Windows；macOS 暂停，不占用 CI 资源。
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,9 +55,11 @@ jobs:
           cache-on-failure: true
       - name: 单元测试
         run: node scripts/cargo-test.mjs
+      - name: Fake Provider HTTP 视频全生命周期验收
+        working-directory: desktop-tauri/src-tauri
+        run: cargo test --locked -p agent2api-server --lib fake_provider_public_video_http_lifecycle_acceptance -- --nocapture
       - name: 检查服务端可执行入口编译
-        # 只在最快的 ubuntu-latest 上顺带检查 bin 入口（总时长仍短于 Windows 单元测试），
-        # 避免拖慢作为整体瓶颈的 Windows / macOS 任务
+        # 只在最快的 ubuntu-latest 上顺带检查 bin 入口。
         if: matrix.os == 'ubuntu-latest'
         working-directory: desktop-tauri/src-tauri
         run: cargo check --locked -p agent2api-server --bin agent2api-server

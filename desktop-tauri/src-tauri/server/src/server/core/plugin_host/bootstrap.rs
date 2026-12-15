@@ -370,6 +370,48 @@ impl GatewayCallbacks for StoreCallbacks {
         })
     }
 
+    fn media_asset_call(
+        &self,
+        provider: String,
+        account: String,
+        operation: String,
+        payload: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            self.check_provider(&provider)?;
+            self.check_account(&account, Some(&provider))?;
+            let store = self.store.clone();
+            crate::server::core::blocking::run(move || {
+                persistent_media_asset_call(&store, &provider, &account, &operation, &payload)
+            }).await
+                .map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?
+                .map_err(|message| proto::WireError::with_code(message, "bad_params"))
+        })
+    }
+
+    fn media_task_call(
+        &self,
+        provider: String,
+        account: String,
+        operation: String,
+        payload: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            self.check_provider(&provider)?;
+            self.check_account(&account, Some(&provider))?;
+            let store = self.store.clone();
+            crate::server::core::blocking::run(move || {
+                persistent_media_task_call(&store, &provider, &account, &operation, &payload)
+            }).await
+                .map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?
+                .map_err(|message| proto::WireError::with_code(message, "bad_params"))
+        })
+    }
+
     fn log(&self, level: String, message: String) {
         super::logs::receive(&self.store, &level, &message, serde_json::Value::Null);
     }
@@ -385,6 +427,327 @@ impl GatewayCallbacks for StoreCallbacks {
         }
         logging::log("Plugin", &format!("通知 {kind}: {payload}"));
     }
+}
+
+/// Dispatch host-owned media storage operations. The account and provider values
+/// have already been resolved from the host account store; payloads never select ownership.
+fn persistent_media_asset_call(
+    accounts: &AccountStore,
+    provider: &str,
+    account: &str,
+    operation: &str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine;
+    use sha2::Digest;
+    use crate::server::db::provider_media_tasks::{Create, Status, Store as TaskStore};
+
+    let db = accounts.database().cloned().ok_or("媒体数据库不可用")?;
+    let tasks = TaskStore::new(db.clone());
+    let assets = crate::server::db::provider_media_assets::Store::new(db)?;
+
+    let field = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+    let now = media_now_ms();
+    match operation {
+        "media.asset.begin" => {
+            let kind = field("kind");
+            let mime = field("mime");
+            let request = serde_json::json!({
+                "operation": "provider_media_asset",
+                "kind": kind,
+                "mime": mime
+            }).to_string();
+            let digest = sha2::Sha256::digest(request.as_bytes());
+            let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let task = if let Some(task_id) = payload.get("task_id").and_then(serde_json::Value::as_str) {
+                if task_id.is_empty() || task_id.len() > 128 {
+                    return Err("媒体任务 ID 无效".into());
+                }
+                let existing = tasks.get(provider, account, task_id)?
+                    .ok_or("媒体任务不存在或无权访问")?;
+                if existing.status != Status::Processing || existing.media_kind != kind || existing.resource_id.is_some() {
+                    return Err("媒体任务状态、类型或输出资源不允许开始上传".into());
+                }
+                existing
+            } else {
+                let task_id = crate::server::core::protocol::random_id("media_task");
+                tasks.create(Create {
+                    task_id,
+                    provider_id: provider.to_string(),
+                    account_id: account.to_string(),
+                    media_kind: kind.to_string(),
+                    request_json: request,
+                    request_digest: digest,
+                    idempotency_key: None,
+                    api_key_id: None,
+                    now,
+                    expires_at: None,
+                })?
+            };
+            match assets.begin(provider, account, &task.task_id, kind, mime, now, None) {
+                Ok(asset) => Ok(serde_json::json!({
+                    "task_id": task.task_id,
+                    "resource_id": asset.resource_id,
+                    "offset": 0,
+                    "mime": asset.mime_type
+                })),
+                Err(error) => {
+                    let _ = tasks.advance(provider, account, &task.task_id, task.revision,
+                        Status::Failed, None, None, Some("asset_begin_failed"), Some(&error), media_now_ms());
+                    Err(error)
+                }
+            }
+        }
+        "media.asset.append" => {
+            let resource_id = field("resource_id");
+            let offset = payload.get("offset").and_then(serde_json::Value::as_u64)
+                .ok_or("媒体分片偏移无效")?;
+            let encoded = field("data");
+            if encoded.is_empty() || encoded.len() > 64 * 1024 {
+                return Err("媒体分片编码大小无效".into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+                .map_err(|_| "媒体分片 Base64 无效")?;
+            if bytes.is_empty() || bytes.len() > 48 * 1024 {
+                return Err("单次媒体分片不得超过 48 KiB".into());
+            }
+            let next = assets.append(provider, account, resource_id, offset, &bytes)?;
+            Ok(serde_json::json!({ "next_offset": next }))
+        }
+        "media.asset.seal" => {
+            let resource_id = field("resource_id");
+            let asset = assets.seal_and_complete(provider, account, resource_id)?;
+            Ok(serde_json::json!({
+                "task_id": asset.task_id,
+                "resource_id": asset.resource_id,
+                "mime": asset.mime_type,
+                "byte_length": asset.byte_length,
+                "sha256": asset.sha256,
+                "state": asset.state
+            }))
+        }
+        "media.asset.list" => {
+            let raw_limit = payload.get("limit").and_then(serde_json::Value::as_u64).unwrap_or(50);
+            if raw_limit == 0 || raw_limit > 50 { return Err("媒体历史列表上限为 50".into()); }
+            let items = assets.list(provider, account, raw_limit as usize, None, None)?
+                .into_iter().filter(|asset| asset.state == "sealed").collect::<Vec<_>>();
+            serde_json::to_value(items).map_err(|error| error.to_string())
+        }
+        "media.asset.read" => {
+            let resource_id = field("resource_id");
+            let offset = payload.get("offset").and_then(serde_json::Value::as_u64)
+                .ok_or("媒体读取偏移无效")?;
+            let raw_length = payload.get("length").and_then(serde_json::Value::as_u64)
+                .unwrap_or(48 * 1024);
+            if raw_length == 0 || raw_length > 48 * 1024 { return Err("单次媒体读取不得超过 48 KiB".into()); }
+            let (asset, bytes) = assets.read_range(provider, account, resource_id, offset, raw_length as usize)?;
+            Ok(serde_json::json!({
+                "resource_id": asset.resource_id,
+                "offset": offset,
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "done": offset.saturating_add(bytes.len() as u64) >= asset.byte_length.unwrap_or(0),
+                "byte_length": asset.byte_length,
+                "mime": asset.mime_type
+            }))
+        }
+        "media.asset.clear_all" => {
+            const BATCH: usize = 50;
+            const MAX_DELETE: usize = 1000;
+            let mut deleted = 0usize;
+            let mut deleted_ids = Vec::new();
+            for _ in 0..(MAX_DELETE / BATCH) {
+                let batch = assets.list(provider, account, BATCH, None, None)?;
+                if batch.is_empty() { break; }
+                let mut batch_deleted = 0usize;
+                for asset in batch {
+                    if assets.delete(provider, account, &asset.resource_id)? {
+                        batch_deleted += 1;
+                        deleted_ids.push(asset.resource_id);
+                    }
+                }
+                deleted += batch_deleted;
+                if batch_deleted == 0 { break; }
+            }
+            let remaining = !assets.list(provider, account, 1, None, None)?.is_empty();
+            Ok(serde_json::json!({
+                "deleted": deleted,
+                "deleted_ids": deleted_ids,
+                "limit": MAX_DELETE,
+                "truncated": remaining
+            }))
+        }
+        "media.asset.delete" => {
+            let deleted = assets.delete(provider, account, field("resource_id"))?;
+            Ok(serde_json::json!({ "deleted": deleted }))
+        }
+        _ => Err("未知的宿主持久化媒体操作".into()),
+    }
+}
+
+/// Dispatch provider task lifecycle operations. Ownership and task IDs are host-controlled.
+fn persistent_media_task_call(
+    accounts: &AccountStore,
+    provider: &str,
+    account: &str,
+    operation: &str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use crate::server::db::provider_media_tasks::{Create, Status, Store as TaskStore};
+    use sha2::{Digest, Sha256};
+
+    let db = accounts.database().cloned().ok_or("媒体数据库不可用")?;
+    let tasks = TaskStore::new(db);
+    let now = media_now_ms();
+    let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+    let optional_text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    let view = |task: &crate::server::db::provider_media_tasks::Task| serde_json::json!({
+        "task_id":task.task_id,
+        "media_kind":task.media_kind,
+        "status":task.status,
+        "upstream_task_id":task.upstream_task_id,
+        "resource_id":task.resource_id,
+        "error_code":task.error_code,
+        "error_message":task.error_message.as_deref().map(super::redact_diagnostic),
+        "cancel_requested":task.cancel_requested,
+        "poll_attempts":task.poll_attempts,
+        "revision":task.revision,
+        "created_at":task.created_at,
+        "updated_at":task.updated_at,
+        "expires_at":task.expires_at
+    });
+
+    match operation {
+        "task.create" => {
+            let media_kind = text("media_kind");
+            if !matches!(media_kind, "image" | "video") { return Err("媒体任务类型无效".into()); }
+            let request = payload.get("request").ok_or("媒体任务缺少请求数据")?;
+            if !request.is_object() { return Err("媒体任务请求必须是 JSON 对象".into()); }
+            let request_json = serde_json::to_string(request).map_err(|_| "媒体任务请求无法序列化")?;
+            if request_json.len() > 64 * 1024 { return Err("媒体任务请求超过 64 KiB".into()); }
+            // The idempotency digest covers both the media kind and the normalized
+            // request. Reusing a key for an image instead of a video is a conflict.
+            let digest_input = serde_json::to_vec(&serde_json::json!({
+                "media_kind": media_kind,
+                "request": request
+            })).map_err(|_| "媒体任务摘要无法计算")?;
+            let digest = Sha256::digest(&digest_input);
+            let request_digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let idempotency_key = match payload.get("idempotency_key") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.clone()),
+                _ => return Err("媒体任务幂等键必须是字符串或 null".into()),
+            };
+            if idempotency_key.as_ref().is_some_and(|key| {
+                key.is_empty() || key.trim() != key || key.len() > 256
+                    || key.chars().any(char::is_control)
+            }) {
+                return Err("媒体任务幂等键无效".into());
+            }
+            let expires_at = match payload.get("expires_at") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or("媒体任务过期时间必须是整数或 null")?),
+            };
+            let task = tasks.create(Create {
+                task_id: crate::server::core::protocol::random_id("media_task"),
+                provider_id: provider.to_string(),
+                account_id: account.to_string(),
+                media_kind: media_kind.to_string(),
+                request_json,
+                request_digest: request_digest.clone(),
+                idempotency_key,
+                api_key_id: None,
+                now,
+                expires_at,
+            })?;
+            Ok(view(&task))
+        }
+        "task.get" => {
+            let task = tasks.get(provider, account, text("task_id"))?
+                .ok_or("媒体任务不存在或无权访问")?;
+            Ok(view(&task))
+        }
+        "task.advance" => {
+            let task_id = text("task_id");
+            let revision = payload.get("revision").and_then(serde_json::Value::as_u64)
+                .ok_or("媒体任务 revision 无效")?;
+            let status_name = text("status");
+            let status: Status = serde_json::from_value(serde_json::json!(status_name))
+                .map_err(|_| "媒体任务状态无效")?;
+            let upstream_task_id = match payload.get("upstream_task_id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                _ => return Err("上游媒体任务 ID 必须是字符串或 null".into()),
+            };
+            if upstream_task_id.is_some_and(|value| {
+                value.is_empty() || value.trim() != value || value.len() > 256
+                    || value.chars().any(char::is_control)
+            }) {
+                return Err("上游媒体任务 ID 无效".into());
+            }
+            let resource_id = match payload.get("resource_id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                _ => return Err("媒体输出资源 ID 必须是字符串或 null".into()),
+            };
+            if resource_id.is_some_and(|value| {
+                value.is_empty() || value.trim() != value || value.len() > 128
+                    || value.chars().any(char::is_control)
+            }) {
+                return Err("媒体输出资源 ID 无效".into());
+            }
+            let error_code = match payload.get("error_code") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                _ => return Err("媒体错误代码必须是字符串或 null".into()),
+            };
+            if error_code.is_some_and(|value| {
+                value.is_empty() || value.len() > 64
+                    || !value.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'_' | b'-' | b'.'))
+            }) {
+                return Err("媒体错误代码格式无效".into());
+            }
+            let error_message = match payload.get("error_message") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                _ => return Err("媒体错误信息必须是字符串或 null".into()),
+            }.map(|value| {
+                let bounded = value.chars().take(2048).collect::<String>();
+                super::redact_diagnostic(&bounded).chars().take(512).collect::<String>()
+            });
+            let task = tasks.advance(provider, account, task_id, revision, status,
+                upstream_task_id, resource_id, error_code, error_message.as_deref(), now)?;
+            Ok(view(&task))
+        }
+        "task.request_cancel" => {
+            let task = tasks.request_cancel(provider, account, text("task_id"), now)?;
+            Ok(view(&task))
+        }
+        "task.list_recoverable" => {
+            // This RPC includes the stored request body for the provider worker.
+            // Return one item only to stay well below the 256 KiB native-call envelope.
+            let limit = payload.get("limit").and_then(serde_json::Value::as_u64).unwrap_or(1);
+            if limit != 1 { return Err("媒体任务恢复调用每次只能读取一项".into()); }
+            let kind = optional_text("media_kind").ok_or("媒体任务恢复调用必须指定类型")?;
+            if !matches!(kind, "image" | "video") { return Err("媒体任务类型筛选无效".into()); }
+            let recoverable = tasks.list_recoverable_for_account_kind(provider, account, kind, limit as usize)?;
+            let items = recoverable.iter().map(|task| {
+                    // Only the provider's trusted, account-scoped worker receives its
+                    // own request body; management API projections never expose it.
+                    let mut item = view(task);
+                    item["request"] = serde_json::from_str(&task.request_json)
+                        .unwrap_or(serde_json::Value::Null);
+                    item
+                }).collect::<Vec<_>>();
+            Ok(serde_json::json!({"data":items}))
+        }
+        _ => Err("未知的宿主持久化媒体任务操作".into()),
+    }
+}
+
+fn media_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis().min(i64::MAX as u128) as i64
 }
 
 /// 插件设置的键前缀（`plugin.<provider>.<key>`）。
@@ -697,4 +1060,696 @@ pub fn spawn(store: AccountStore) {
         super::wasm::tasks::spawn(store);
         super::catalog::spawn();
     });
+}
+
+
+#[cfg(test)]
+mod persistent_media_asset_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn host_media_task_bridge_is_idempotent_scoped_and_recoverable() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("a2a-host-task-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent2api.db");
+        let db = crate::server::db::Db::open(&path).unwrap();
+        let accounts = AccountStore::with_db(Some(db));
+
+        let request = serde_json::json!({"prompt":"short cinematic clip","duration":8,"aspect_ratio":"16:9"});
+        let payload = serde_json::json!({
+            "media_kind":"video",
+            "request":request,
+            "idempotency_key":"client-request-001"
+        });
+        let created = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &payload).unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        assert_eq!(created["status"], "queued");
+        assert!(created.get("request_json").is_none());
+        assert!(created.get("request_digest").is_none());
+        assert!(created.get("idempotency_key").is_none());
+
+        let repeated = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &payload).unwrap();
+        assert_eq!(repeated["task_id"].as_str(), Some(task_id.as_str()));
+
+        let changed = serde_json::json!({
+            "media_kind":"video",
+            "request":{"prompt":"different clip","duration":8,"aspect_ratio":"16:9"},
+            "idempotency_key":"client-request-001"
+        });
+        assert!(persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &changed).is_err());
+        let changed_kind = serde_json::json!({
+            "media_kind":"image",
+            "request":request,
+            "idempotency_key":"client-request-001"
+        });
+        assert!(persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &changed_kind).is_err());
+
+        assert!(persistent_media_task_call(&accounts, "muse", "account-b",
+            "task.get", &serde_json::json!({"task_id":task_id})).is_err());
+
+        let cancel = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.request_cancel", &serde_json::json!({"task_id":task_id})).unwrap();
+        assert_eq!(cancel["status"], "canceled");
+        assert_eq!(cancel["cancel_requested"], true);
+
+        let canceled_recoverable = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.list_recoverable", &serde_json::json!({"limit":1,"media_kind":"video"})).unwrap();
+        assert_eq!(canceled_recoverable["data"].as_array().map(Vec::len), Some(0));
+
+        let active = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &serde_json::json!({
+                "media_kind":"video",
+                "request":{"prompt":"active cancellation test","duration":5}
+            })).unwrap();
+        let active_id = active["task_id"].as_str().unwrap().to_string();
+        let active = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.advance", &serde_json::json!({
+                "task_id":active_id,
+                "revision":active["revision"],
+                "status":"processing"
+            })).unwrap();
+        assert_eq!(active["status"], "processing");
+        let active_cancel = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.request_cancel", &serde_json::json!({"task_id":active_id})).unwrap();
+        assert_eq!(active_cancel["status"], "cancel_pending");
+        assert_eq!(active_cancel["cancel_requested"], true);
+
+        // A provider completion that races cancellation must use the revision it
+        // observed before cancellation. The host rejects that stale write and
+        // keeps the persisted cancellation intent as the winning transition.
+        let stale_completion = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.advance", &serde_json::json!({
+                "task_id":active_id,
+                "revision":active["revision"],
+                "status":"completed",
+                "resource_id":"must-not-be-attached"
+            }));
+        assert!(stale_completion.is_err(), "取消后的旧 revision 不得覆盖终态");
+        let after_race = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.get", &serde_json::json!({"task_id":active_id})).unwrap();
+        assert_eq!(after_race["status"], "cancel_pending");
+        assert_eq!(after_race["cancel_requested"], true);
+        assert!(after_race["resource_id"].is_null());
+
+        let recoverable = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.list_recoverable", &serde_json::json!({"limit":1,"media_kind":"video"})).unwrap();
+        assert_eq!(recoverable["data"].as_array().map(Vec::len), Some(1));
+        assert_eq!(recoverable["data"][0]["task_id"], active_id);
+        assert_eq!(recoverable["data"][0]["request"]["prompt"], "active cancellation test");
+        let other = persistent_media_task_call(&accounts, "muse", "account-b",
+            "task.list_recoverable", &serde_json::json!({"limit":1,"media_kind":"video"})).unwrap();
+        assert_eq!(other["data"].as_array().map(Vec::len), Some(0));
+
+        let queued_upload = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.create", &serde_json::json!({
+                "media_kind":"video",
+                "request":{"prompt":"asset ownership test","duration":5},
+            })).unwrap();
+        let upload_task_id = queued_upload["task_id"].as_str().unwrap().to_string();
+        let processing = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.advance", &serde_json::json!({
+                "task_id":upload_task_id,
+                "revision":queued_upload["revision"],
+                "status":"processing"
+            })).unwrap();
+        let asset = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.begin", &serde_json::json!({
+                "task_id":upload_task_id,
+                "kind":"video",
+                "mime":"video/mp4"
+            })).unwrap();
+        assert_eq!(asset["task_id"].as_str(), Some(upload_task_id.as_str()));
+        assert_eq!(processing["status"], "processing");
+
+        // Exercise the same host-owned resource bridge used by a provider worker:
+        // unsealed resources stay private, malformed chunks cannot advance the offset,
+        // and only a successful seal publishes the completed task.
+        let resource_id = asset["resource_id"].as_str().unwrap().to_string();
+        let hidden_uploads = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.list", &serde_json::json!({"limit":50})).unwrap();
+        assert!(hidden_uploads.as_array().unwrap().is_empty(),
+            "an uploading resource must not appear in sealed media history");
+
+        let media_bytes: &[u8] = b"fake-provider-video-payload";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(media_bytes);
+        assert!(persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.append", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":1,
+                "data":encoded
+            })).is_err(), "out-of-order chunks must be rejected");
+
+        assert!(persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.append", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "data":"not-base64!"
+            })).is_err(), "invalid base64 must be rejected before persistence");
+
+        let oversized_chunk = vec![b'x'; 48 * 1024 + 1];
+        let oversized_encoded = base64::engine::general_purpose::STANDARD.encode(&oversized_chunk);
+        assert!(persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.append", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "data":oversized_encoded
+            })).is_err(), "chunks larger than 48 KiB must be rejected");
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(media_bytes);
+        let appended = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.append", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "data":encoded
+            })).unwrap();
+        assert_eq!(appended["next_offset"].as_u64(), Some(media_bytes.len() as u64));
+
+        let sealed = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.seal", &serde_json::json!({"resource_id":resource_id})).unwrap();
+        assert_eq!(sealed["state"], "sealed");
+        assert_eq!(sealed["byte_length"].as_u64(), Some(media_bytes.len() as u64));
+        let published_assets = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.list", &serde_json::json!({"limit":50})).unwrap();
+        assert_eq!(published_assets.as_array().unwrap().len(), 1);
+        assert_eq!(published_assets[0]["resource_id"], resource_id);
+
+        // A retried seal after a lost response must be idempotent through the
+        // actual host bridge: it returns the same durable resource and digest.
+        let sealed_retry = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.seal", &serde_json::json!({"resource_id":resource_id})).unwrap();
+        assert_eq!(sealed_retry["resource_id"], sealed["resource_id"]);
+        assert_eq!(sealed_retry["sha256"], sealed["sha256"]);
+        assert_eq!(sealed_retry["byte_length"], sealed["byte_length"]);
+
+        let completed = persistent_media_task_call(&accounts, "muse", "account-a",
+            "task.get", &serde_json::json!({"task_id":upload_task_id})).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["resource_id"], resource_id);
+
+        let downloaded = persistent_media_asset_call(&accounts, "muse", "account-a",
+            "media.asset.read", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "length":48
+            })).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(downloaded["data"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, media_bytes);
+        assert!(persistent_media_asset_call(&accounts, "muse", "account-b",
+            "media.asset.read", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "length":48
+            })).is_err());
+
+        // Reopen the SQLite database to verify that the host bridge state and sealed
+        // output survive a host restart, not merely an in-memory task object.
+        drop(accounts);
+        let reopened = AccountStore::with_db(Some(crate::server::db::Db::open(&path).unwrap()));
+        let after_restart = persistent_media_task_call(&reopened, "muse", "account-a",
+            "task.get", &serde_json::json!({"task_id":upload_task_id})).unwrap();
+        assert_eq!(after_restart["status"], "completed");
+        assert_eq!(after_restart["resource_id"], resource_id);
+        let persisted_asset = persistent_media_asset_call(&reopened, "muse", "account-a",
+            "media.asset.read", &serde_json::json!({
+                "resource_id":resource_id,
+                "offset":0,
+                "length":48
+            })).unwrap();
+        let persisted_bytes = base64::engine::general_purpose::STANDARD
+            .decode(persisted_asset["data"].as_str().unwrap()).unwrap();
+        assert_eq!(persisted_bytes, media_bytes);
+
+        // Exercise cancellation through the same host bridge before sealing.
+        // A late provider output must not publish a resource or complete the task.
+        let canceled_upload = persistent_media_task_call(&reopened, "muse", "account-a",
+            "task.create", &serde_json::json!({
+                "media_kind":"video",
+                "request":{"prompt":"output must lose to cancellation","duration":5}
+            })).unwrap();
+        let canceled_task_id = canceled_upload["task_id"].as_str().unwrap().to_string();
+        let canceled_processing = persistent_media_task_call(&reopened, "muse", "account-a",
+            "task.advance", &serde_json::json!({
+                "task_id":canceled_task_id,
+                "revision":canceled_upload["revision"],
+                "status":"processing"
+            })).unwrap();
+        assert_eq!(canceled_processing["status"], "processing");
+        let canceled_asset = persistent_media_asset_call(&reopened, "muse", "account-a",
+            "media.asset.begin", &serde_json::json!({
+                "task_id":canceled_task_id,
+                "kind":"video",
+                "mime":"video/mp4"
+            })).unwrap();
+        let canceled_resource_id = canceled_asset["resource_id"].as_str().unwrap().to_string();
+        let canceled_append = persistent_media_asset_call(&reopened, "muse", "account-a",
+            "media.asset.append", &serde_json::json!({
+                "resource_id":canceled_resource_id,
+                "offset":0,
+                "data":encoded
+            })).unwrap();
+        assert_eq!(canceled_append["next_offset"].as_u64(), Some(media_bytes.len() as u64));
+        let cancel_intent = persistent_media_task_call(&reopened, "muse", "account-a",
+            "task.request_cancel", &serde_json::json!({"task_id":canceled_task_id})).unwrap();
+        assert_eq!(cancel_intent["status"], "cancel_pending");
+        assert_eq!(cancel_intent["cancel_requested"], true);
+        assert!(persistent_media_asset_call(&reopened, "muse", "account-a",
+            "media.asset.seal", &serde_json::json!({"resource_id":canceled_resource_id})).is_err());
+        let canceled_after_late_output = persistent_media_task_call(&reopened, "muse", "account-a",
+            "task.get", &serde_json::json!({"task_id":canceled_task_id})).unwrap();
+        assert_eq!(canceled_after_late_output["status"], "cancel_pending");
+        assert_eq!(canceled_after_late_output["cancel_requested"], true);
+        assert!(canceled_after_late_output["resource_id"].is_null());
+        let canceled_resource = persistent_media_asset_call(&reopened, "muse", "account-a",
+            "media.asset.list", &serde_json::json!({"limit":50})).unwrap();
+        assert!(!canceled_resource.as_array().unwrap().iter().any(|asset|
+            asset["resource_id"].as_str() == Some(canceled_resource_id.as_str())
+                && asset["state"] == "sealed"));
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_callbacks_authorize_media_rpc_and_keep_ownership_host_bound() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::store_callbacks_authorize_media_rpc_and_keep_ownership_host_bound"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let nonce = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                    let dir = std::env::temp_dir().join(format!(
+                        "a2a-media-callback-{}-{nonce}", std::process::id()
+                    ));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let db = crate::server::db::Db::open(&dir.join("agent2api.db")).unwrap();
+                    let accounts = AccountStore::with_db(Some(db));
+                    let account_a = accounts.plugin_upsert_account(
+                        "fake-uid-a", "fake-video", "Fake account",
+                        &serde_json::json!({"token":"test-secret"}),
+                        &serde_json::json!({"name":"Fake account"}),
+                        false,
+                    ).unwrap()["id"].as_str().unwrap().to_string();
+                    let account_b = accounts.plugin_upsert_account(
+                        "fake-uid-b", "other-provider", "Other provider account",
+                        &serde_json::json!({"token":"other-secret"}),
+                        &serde_json::json!({"name":"Other provider account"}),
+                        false,
+                    ).unwrap()["id"].as_str().unwrap().to_string();
+                    let account_c = accounts.plugin_upsert_account(
+                        "fake-uid-c", "fake-video", "Second fake account",
+                        &serde_json::json!({"token":"second-secret"}),
+                        &serde_json::json!({"name":"Second fake account"}),
+                        false,
+                    ).unwrap()["id"].as_str().unwrap().to_string();
+
+                    let callbacks = StoreCallbacks::for_providers(
+                        accounts.clone(), vec!["fake-video".to_string()]
+                    );
+
+                    // Malformed provider-controlled identifiers and error codes are
+                    // rejected at the host RPC boundary before the task revision moves.
+                    for malformed_key in [serde_json::json!(123), serde_json::json!({"key":"bad"}), serde_json::json!(false)] {
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.create".into(),
+                            serde_json::json!({
+                                "media_kind":"video",
+                                "request":{"prompt":"must not lose idempotency"},
+                                "idempotency_key":malformed_key
+                            }),
+                        ).await;
+                        assert!(rejected.is_err(), "non-string idempotency keys must be rejected");
+                    }
+                    for malformed_key in [" leading", "trailing ", "line\nbreak", "nul\0byte"] {
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.create".into(),
+                            serde_json::json!({
+                                "media_kind":"video",
+                                "request":{"prompt":"malformed idempotency key"},
+                                "idempotency_key":malformed_key
+                            }),
+                        ).await;
+                        assert!(rejected.is_err(), "malformed idempotency key text must be rejected");
+                    }
+                    for malformed_expiry in [
+                        serde_json::json!("tomorrow"),
+                        serde_json::json!(true),
+                        serde_json::json!({"timestamp":123}),
+                    ] {
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.create".into(),
+                            serde_json::json!({
+                                "media_kind":"video",
+                                "request":{"prompt":"malformed expiry"},
+                                "expires_at":malformed_expiry
+                            }),
+                        ).await;
+                        assert!(rejected.is_err(), "non-integer expiry must be rejected");
+                    }
+                    let validation_task = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.create".into(),
+                        serde_json::json!({
+                            "media_kind":"video",
+                            "request":{"prompt":"host boundary validation"}
+                        }),
+                    ).await.unwrap();
+                    for bad_id in [" leading", "trailing ", "line\nbreak", "nul\0byte"] {
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.advance".into(),
+                            serde_json::json!({
+                                "task_id":validation_task["task_id"],
+                                "revision":validation_task["revision"],
+                                "status":"processing",
+                                "upstream_task_id":bad_id
+                            }),
+                        ).await;
+                        assert!(rejected.is_err(), "malformed upstream ID must be rejected");
+                    }
+                    for bad_code in ["", "bad code", "line\nbreak", "非ASCII"] {
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.advance".into(),
+                            serde_json::json!({
+                                "task_id":validation_task["task_id"],
+                                "revision":validation_task["revision"],
+                                "status":"failed",
+                                "error_code":bad_code
+                            }),
+                        ).await;
+                        assert!(rejected.is_err(), "malformed error code must be rejected");
+                    }
+                    for malformed in [
+                        serde_json::json!({"upstream_task_id":123}),
+                        serde_json::json!({"upstream_task_id":{"id":"bad"}}),
+                        serde_json::json!({"resource_id":false}),
+                        serde_json::json!({"resource_id":["bad"]}),
+                        serde_json::json!({"error_code":500}),
+                        serde_json::json!({"error_code":{"code":"bad"}}),
+                        serde_json::json!({"error_message":true}),
+                    ] {
+                        let mut payload = serde_json::json!({
+                            "task_id":validation_task["task_id"],
+                            "revision":validation_task["revision"],
+                            "status":"processing"
+                        });
+                        for (key, value) in malformed.as_object().unwrap() {
+                            payload[key] = value.clone();
+                        }
+                        let rejected = callbacks.media_task_call(
+                            "fake-video".into(), account_a.clone(),
+                            "task.advance".into(), payload,
+                        ).await;
+                        assert!(rejected.is_err(), "wrong JSON field type must be rejected");
+                    }
+                    let unchanged = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.get".into(),
+                        serde_json::json!({"task_id":validation_task["task_id"]}),
+                    ).await.unwrap();
+                    assert_eq!(unchanged["status"], "queued");
+                    assert_eq!(unchanged["revision"], validation_task["revision"]);
+
+                    // A provider cannot call a media operation outside the pack grant.
+                    let denied_provider = callbacks.media_task_call(
+                        "other-provider".into(), account_b.clone(),
+                        "task.create".into(),
+                        serde_json::json!({"media_kind":"video","request":{"prompt":"denied"}}),
+                    ).await;
+                    assert!(denied_provider.is_err(), "包外 provider 必须被拒绝");
+
+                    // A granted provider still cannot claim another provider's account.
+                    let denied_account = callbacks.media_task_call(
+                        "fake-video".into(), account_b.clone(),
+                        "task.create".into(),
+                        serde_json::json!({"media_kind":"video","request":{"prompt":"denied"}}),
+                    ).await;
+                    assert!(denied_account.is_err(), "其他 provider 的账号必须被拒绝");
+
+                    // Cancellation must survive the same StoreCallbacks boundary as
+                    // task creation/advancement; a stale provider completion cannot win.
+                    let cancel_created = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.create".into(),
+                        serde_json::json!({
+                            "media_kind":"video",
+                            "request":{"prompt":"callback cancellation race"}
+                        }),
+                    ).await.unwrap();
+                    let cancel_processing = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.advance".into(),
+                        serde_json::json!({
+                            "task_id":cancel_created["task_id"],
+                            "revision":cancel_created["revision"],
+                            "status":"processing"
+                        }),
+                    ).await.unwrap();
+                    assert_eq!(cancel_processing["status"], "processing");
+                    let cancel_pending = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.request_cancel".into(),
+                        serde_json::json!({"task_id":cancel_created["task_id"]}),
+                    ).await.unwrap();
+                    assert_eq!(cancel_pending["status"], "cancel_pending");
+                    assert_eq!(cancel_pending["cancel_requested"], true);
+                    let stale_completion = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.advance".into(),
+                        serde_json::json!({
+                            "task_id":cancel_created["task_id"],
+                            "revision":cancel_processing["revision"],
+                            "status":"completed",
+                            "resource_id":"must-not-be-published"
+                        }),
+                    ).await;
+                    assert!(stale_completion.is_err(), "StoreCallbacks 不得接受取消后的旧完成回调");
+                    let canceled_state = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.get".into(),
+                        serde_json::json!({"task_id":cancel_created["task_id"]}),
+                    ).await.unwrap();
+                    assert_eq!(canceled_state["status"], "cancel_pending");
+                    assert!(canceled_state["resource_id"].is_null());
+
+                    // Race at the final media-asset seal boundary: cancellation may
+                    // arrive after the last chunk but before seal() auto-completes the
+                    // task. The asset bridge must not publish a canceled task as done.
+                    let seal_race_created = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.create".into(),
+                        serde_json::json!({
+                            "media_kind":"video",
+                            "request":{"prompt":"cancel while sealing"}
+                        }),
+                    ).await.unwrap();
+                    let seal_race_processing = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.advance".into(),
+                        serde_json::json!({
+                            "task_id":seal_race_created["task_id"],
+                            "revision":seal_race_created["revision"],
+                            "status":"processing"
+                        }),
+                    ).await.unwrap();
+                    let seal_race_asset = callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.begin".into(),
+                        serde_json::json!({
+                            "task_id":seal_race_created["task_id"],
+                            "kind":"video",
+                            "mime":"video/mp4"
+                        }),
+                    ).await.unwrap();
+                    let seal_race_resource = seal_race_asset["resource_id"].as_str().unwrap().to_string();
+                    let seal_race_bytes = base64::engine::general_purpose::STANDARD.encode(b"fake-video-final-chunk");
+                    callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.append".into(),
+                        serde_json::json!({
+                            "resource_id":seal_race_resource,
+                            "offset":0,
+                            "data":seal_race_bytes
+                        }),
+                    ).await.unwrap();
+                    let seal_race_cancel = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.request_cancel".into(),
+                        serde_json::json!({"task_id":seal_race_created["task_id"]}),
+                    ).await.unwrap();
+                    assert_eq!(seal_race_cancel["status"], "cancel_pending");
+                    let late_seal = callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.seal".into(),
+                        serde_json::json!({"resource_id":seal_race_resource}),
+                    ).await;
+                    assert!(late_seal.is_err(), "取消后的最终资源封存不得完成任务");
+                    let seal_race_state = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.get".into(),
+                        serde_json::json!({"task_id":seal_race_created["task_id"]}),
+                    ).await.unwrap();
+                    assert_eq!(seal_race_state["status"], "cancel_pending");
+                    assert!(seal_race_state["resource_id"].is_null());
+                    callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.advance".into(),
+                        serde_json::json!({
+                            "task_id":seal_race_created["task_id"],
+                            "revision":seal_race_cancel["revision"],
+                            "status":"canceled"
+                        }),
+                    ).await.unwrap();
+                    callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.delete".into(),
+                        serde_json::json!({"resource_id":seal_race_resource}),
+                    ).await.unwrap();
+                    assert_eq!(seal_race_processing["status"], "processing");
+
+                    let created = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.create".into(),
+                        serde_json::json!({
+                            "media_kind":"video",
+                            "request":{"prompt":"rpc-shaped fake video"}
+                        }),
+                    ).await.unwrap();
+                    let task_id = created["task_id"].as_str().unwrap().to_string();
+                    assert_eq!(created["status"], "queued");
+
+                    let processing = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.advance".into(),
+                        serde_json::json!({
+                            "task_id":task_id,
+                            "revision":created["revision"],
+                            "status":"processing"
+                        }),
+                    ).await.unwrap();
+                    assert_eq!(processing["status"], "processing");
+
+                    let asset = callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.begin".into(),
+                        serde_json::json!({
+                            "task_id":task_id,
+                            "kind":"video",
+                            "mime":"video/mp4"
+                        }),
+                    ).await.unwrap();
+                    let resource_id = asset["resource_id"].as_str().unwrap().to_string();
+                    let bytes = b"rpc-fake-video";
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.append".into(),
+                        serde_json::json!({
+                            "resource_id":resource_id,
+                            "offset":0,
+                            "data":encoded
+                        }),
+                    ).await.unwrap();
+                    callbacks.media_asset_call(
+                        "fake-video".into(), account_a.clone(),
+                        "media.asset.seal".into(),
+                        serde_json::json!({"resource_id":resource_id}),
+                    ).await.unwrap();
+
+                    let completed = callbacks.media_task_call(
+                        "fake-video".into(), account_a.clone(),
+                        "task.get".into(),
+                        serde_json::json!({"task_id":task_id}),
+                    ).await.unwrap();
+                    assert_eq!(completed["status"], "completed");
+                    assert_eq!(completed["resource_id"], resource_id);
+
+                    let cross_account_read = callbacks.media_asset_call(
+                        "fake-video".into(), account_c.clone(),
+                        "media.asset.read".into(),
+                        serde_json::json!({
+                            "resource_id":resource_id,
+                            "offset":0,
+                            "length":48
+                        }),
+                    ).await;
+                    assert!(cross_account_read.is_err());
+
+                    drop(callbacks);
+                    drop(accounts);
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn host_media_asset_bridge_persists_chunks_and_enforces_account_scope() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("a2a-host-media-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent2api.db");
+        let db = crate::server::db::Db::open(&path).unwrap();
+        let accounts = AccountStore::with_db(Some(db));
+
+        let begun = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.begin",
+            &serde_json::json!({"kind":"image","mime":"image/png"})).unwrap();
+        let resource_id = begun["resource_id"].as_str().unwrap();
+        let bytes = b"durable-image-bytes";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let appended = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.append",
+            &serde_json::json!({"resource_id":resource_id,"offset":0,"data":encoded})).unwrap();
+        assert_eq!(appended["next_offset"].as_u64(), Some(bytes.len() as u64));
+
+        let sealed = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.seal",
+            &serde_json::json!({"resource_id":resource_id})).unwrap();
+        assert_eq!(sealed["state"], "sealed");
+        assert_eq!(sealed["byte_length"].as_u64(), Some(bytes.len() as u64));
+
+        let listed = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.list",
+            &serde_json::json!({"limit":50})).unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+        let other_account = persistent_media_asset_call(&accounts, "muse", "account-b", "media.asset.read",
+            &serde_json::json!({"resource_id":resource_id,"offset":0,"length":48})); 
+        assert!(other_account.is_err());
+
+        let read = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.read",
+            &serde_json::json!({"resource_id":resource_id,"offset":0,"length":48})).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(read["data"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, bytes);
+
+        let deleted = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.delete",
+            &serde_json::json!({"resource_id":resource_id})).unwrap();
+        assert_eq!(deleted["deleted"], true);
+        let after_delete = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.read",
+            &serde_json::json!({"resource_id":resource_id,"offset":0,"length":48}));
+        assert!(after_delete.is_err());
+
+        let unfinished = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.begin",
+            &serde_json::json!({"kind":"image","mime":"image/jpeg"})).unwrap();
+        let unfinished_task = unfinished["task_id"].as_str().unwrap().to_string();
+        let cleared = persistent_media_asset_call(&accounts, "muse", "account-a", "media.asset.clear_all",
+            &serde_json::json!({})).unwrap();
+        assert_eq!(cleared["deleted"].as_u64(), Some(1));
+        assert_eq!(cleared["truncated"], false);
+        let db = accounts.database().unwrap().clone();
+        let task = crate::server::db::provider_media_tasks::Store::new(db)
+            .get("muse", "account-a", &unfinished_task).unwrap().unwrap();
+        assert_eq!(task.status, crate::server::db::provider_media_tasks::Status::Failed);
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
